@@ -90,6 +90,60 @@ jobs:
               s, n = re.subn(r'static int _fastHash\(String string\) \{.*?\n  \}', replacement, p.read_text(), flags=re.S)
               assert n == 1, name
               p.write_text(s)
+          # Native OS capability checks must never query dart:io Platform in a browser.
+          for p in Path('lib').rglob('*.dart'):
+              s = p.read_text()
+              out = re.sub(r'\bPlatform\.is(?:Android|IOS|Linux|MacOS|Windows|Fuchsia)\b', 'false', s)
+              if out != s:
+                  p.write_text(out)
+          def edit(name, before, after):
+              p = Path(name)
+              s = p.read_text()
+              assert before in s, (name, before)
+              p.write_text(s.replace(before, after, 1))
+          # Keep logs in memory rather than opening a native filesystem file.
+          edit('lib/services/finamp_logs_helper.dart',
+               'WidgetsFlutterBinding.ensureInitialized();',
+               'WidgetsFlutterBinding.ensureInitialized();\n    if (kIsWeb) return;')
+          edit('lib/services/environment_metadata.dart',
+               'final deviceInfoPlugin = DeviceInfoPlugin();',
+               '''final deviceInfoPlugin = DeviceInfoPlugin();
+              if (const bool.fromEnvironment('dart.library.js_interop')) {
+                final info = await deviceInfoPlugin.webBrowserInfo;
+                return DeviceInfo(deviceName: info.browserName.name, deviceModel: info.platform ?? 'Browser', osVersion: 'Web', platform: 'Web');
+              }''')
+          # Use Hive's IndexedDB support, not path_provider or native files.
+          p = Path('lib/main.dart')
+          s = p.read_text()
+          start = s.index('  final dir = ', s.index('Future<void> setupHive()'))
+          end = s.index('  Hive.registerAdapters();', start)
+          s = s[:start] + '  WidgetsFlutterBinding.ensureInitialized();\n  Hive.init(null);\n' + s[end:]
+          start = s.index('Future<void> setupHive()')
+          end = s.index('Future<void> _setupProviders', start)
+          block = s[start:end].replace(', path: dir.path', '').replace('directory: dir.path,', "directory: '',")
+          a = block.index('  final compactFile =')
+          b = block.index('  final isar =', a)
+          block = block[:a] + block[b:]
+          s = s[:start] + block + s[end:]
+          s = s.replace('    Logger("ErrorApp").severe(error, null, trace);',
+                        '    print("FINAMP_STARTUP_ERROR: $error\\n$trace");\n    Logger("ErrorApp").severe(error, null, trace);')
+          s = s.replace('  DartPluginRegistrant.ensureInitialized();', '  if (!kIsWeb) DartPluginRegistrant.ensureInitialized();')
+          s = s.replace('  await findSystemLocale();', '  if (!kIsWeb) await findSystemLocale();')
+          s = s.replace('    runApp(const Finamp());', '    runApp(const Finamp());\n    print("FINAMP_STARTUP_OK");')
+          s = s.replace('    await _setupOSIntegration(args);', '    if (!kIsWeb) await _setupOSIntegration(args);')
+          p.write_text(s)
+          edit('lib/models/finamp_models.dart',
+               'Future<void> updateCurrentPath() async {',
+               "Future<void> updateCurrentPath() async {\n    if (kIsWeb) { _currentPath = '/web-downloads'; return; }")
+          # Browser uses ordinary asynchronous HTTP, without native isolates.
+          p = Path('lib/services/jellyfin_api_helper.dart')
+          s = p.read_text().replace('    _startBackgroundWorker();', '    if (!const bool.fromEnvironment("dart.library.js_interop")) _startBackgroundWorker();')
+          p.write_text(s)
+          p = Path('lib/services/jellyfin_api.dart')
+          s = p.read_text()
+          s = "import 'package:http/browser_client.dart';\n" + s
+          s = s.replace('client: http.IOClient(', 'client: kIsWeb ? BrowserClient() : http.IOClient(', 1)
+          p.write_text(s)
           print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
           PY
       - name: Compile adapted Finamp for web
@@ -109,3 +163,53 @@ jobs:
         with:
           name: finamp-web
           path: build/web
+
+      - name: Test browser startup
+        id: smoke
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/finamp-test" browser-report
+          npm install --prefix "$RUNNER_TEMP/finamp-test" playwright@1.51.1
+          "$RUNNER_TEMP/finamp-test/node_modules/.bin/playwright" install --with-deps chromium
+          mkdir -p "$RUNNER_TEMP/finamp-site"
+          ln -s "$PWD/build/web" "$RUNNER_TEMP/finamp-site/finamp"
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/finamp-site" > browser-report/http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          cat > "$RUNNER_TEMP/finamp-test/smoke.cjs" <<'JS'
+          const { chromium, devices } = require('playwright');
+          const fs = require('fs');
+          (async () => {
+            const browser = await chromium.launch({headless:true});
+            const page = await browser.newPage({...devices['iPhone 13'], defaultBrowserType:'chromium'});
+            const logs = [];
+            let started = false, failed = false;
+            function log(s) { logs.push(s); console.log(s); }
+            page.on('console', m => {
+              const s = m.text();
+              log('console ' + m.type() + ': ' + s);
+              if(s.includes('FINAMP_STARTUP_OK')) started = true;
+              if(s.includes('FINAMP_STARTUP_ERROR')) failed = true;
+            });
+            page.on('pageerror', e => {failed = true; log('pageerror: ' + e.stack);});
+            page.on('requestfailed', req => log('requestfailed: ' + req.url() + ' ' + req.failure()?.errorText));
+            try {
+              await page.goto('http://127.0.0.1:8765/finamp/', {waitUntil:'domcontentloaded'});
+              for(let i=0; i<45 && !started && !failed; i++) await page.waitForTimeout(1000);
+              await page.waitForTimeout(2500);
+              await page.screenshot({path:'browser-report/startup.png'});
+              if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
+            } finally {
+              fs.writeFileSync('browser-report/console.txt', logs.join('\n'));
+              await browser.close();
+            }
+          })().catch(e=>{console.error(e);process.exitCode=1;});
+          JS
+          node "$RUNNER_TEMP/finamp-test/smoke.cjs"
+      - name: Upload browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: browser-report
+          path: browser-report
+          if-no-files-found: ignore
