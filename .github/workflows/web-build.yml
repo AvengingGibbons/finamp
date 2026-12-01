@@ -143,6 +143,10 @@ jobs:
           s = p.read_text()
           s = "import 'package:http/browser_client.dart';\n" + s
           s = s.replace('client: http.IOClient(', 'client: kIsWeb ? BrowserClient() : http.IOClient(', 1)
+          s, count = re.subn(r'Future<DeviceInfo> getDeviceInfo\(\{required String deviceId\}\) async \{.*?^}', '''Future<DeviceInfo> getDeviceInfo({required String deviceId}) async {
+            return DeviceInfo(name: "Finamp Web", id: deviceId);
+          }''', s, flags=re.S | re.M)
+          assert count == 1, 'getDeviceInfo replacement'
           p.write_text(s)
           print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
           PY
@@ -150,7 +154,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          flutter build web --release --base-href /finamp/ --no-pub 2>&1 | tee web-build.log
+          flutter build web --release --base-href /finamp/ --no-pub --no-wasm-dry-run 2>&1 | tee web-build.log
       - name: Upload compiler log
         if: always()
         uses: actions/upload-artifact@v6
