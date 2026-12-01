@@ -1,0 +1,51 @@
+name: Finamp Web
+on:
+  workflow_dispatch:
+  push:
+    branches: [web-port]
+permissions:
+  contents: read
+concurrency:
+  group: finamp-web-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read upstream Flutter version
+        id: flutter-version
+        uses: ./.github/actions/flutter-version
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.flutter-version.outputs.version }}
+          cache: false
+          pub-cache: true
+      - name: Generate web scaffold if missing
+        run: |
+          if [ ! -f web/index.html ]; then
+            temp="$(mktemp -d)"
+            flutter create --platforms=web --project-name finamp --no-pub "$temp/finamp"
+            cp -r "$temp/finamp/web" web
+          fi
+      - name: Resolve dependencies
+        run: flutter pub get
+      - name: Build original Finamp for web
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build web --release --base-href /finamp/ --no-pub 2>&1 | tee web-build.log
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: web-build-log
+          path: web-build.log
+          if-no-files-found: ignore
+      - name: Upload compiled website
+        uses: actions/upload-artifact@v6
+        with:
+          name: finamp-web
+          path: build/web
