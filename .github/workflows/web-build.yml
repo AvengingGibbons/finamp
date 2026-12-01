@@ -148,13 +148,29 @@ jobs:
           }''', s, flags=re.S | re.M)
           assert count == 1, 'getDeviceInfo replacement'
           p.write_text(s)
+          # Give browser startup a valid initial locale, and emit the
+          # existing startup milestones so release-build crashes are traceable.
+          p = Path('lib/main.dart')
+          s = p.read_text()
+          s = "import 'package:intl/intl.dart';\n" + s
+          s = s.replace('    startTime = DateTime.now();',
+                        "    WidgetsFlutterBinding.ensureInitialized();\n    Intl.defaultLocale = 'en_GB';\n    Intl.systemLocale = 'en_GB';\n    startTime = DateTime.now();")
+          s = re.sub(r'(_mainLog\.info\("([^"\n]+)"\);)', lambda m: m.group(1) + '\n    print("FINAMP_STAGE: ' + m.group(2) + '");', s)
+          s = s.replace('  unawaited(fetchSystemPalette());', '  if (!kIsWeb) unawaited(fetchSystemPalette());')
+          p.write_text(s)
+          p = Path('lib/services/theme_provider.dart')
+          s = p.read_text().replace('Future<void> fetchSystemPalette() async {', 'Future<void> fetchSystemPalette() async {\n  return;')
+          p.write_text(s)
+          p = Path('web/index.html')
+          s = p.read_text().replace('<html>', '<html lang="en-GB">', 1)
+          p.write_text(s)
           print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
           PY
       - name: Compile adapted Finamp for web
         shell: bash
         run: |
           set -o pipefail
-          flutter build web --release --base-href /finamp/ --no-pub --no-wasm-dry-run 2>&1 | tee web-build.log
+          flutter build web --release --base-href /finamp/ --no-pub --no-wasm-dry-run --source-maps 2>&1 | tee web-build.log
       - name: Upload compiler log
         if: always()
         uses: actions/upload-artifact@v6
@@ -185,7 +201,7 @@ jobs:
           const fs = require('fs');
           (async () => {
             const browser = await chromium.launch({headless:true});
-            const page = await browser.newPage({...devices['iPhone 13'], defaultBrowserType:'chromium'});
+            const page = await browser.newPage({...devices['iPhone 13'], defaultBrowserType:'chromium', locale:'en-GB'});
             const logs = [];
             let started = false, failed = false;
             function log(s) { logs.push(s); console.log(s); }
