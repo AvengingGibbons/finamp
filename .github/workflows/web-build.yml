@@ -32,7 +32,67 @@ jobs:
           fi
       - name: Resolve dependencies
         run: flutter pub get
-      - name: Build original Finamp for web
+      - name: Apply browser-only compatibility adaptations
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          # These features are desktop-specific. Keep upstream sources intact
+          # in git; replace only in the disposable web build checkout.
+          Path('lib/services/audio_service_smtc.dart').write_text('''
+          class AudioServiceSMTC {
+            static void registerWith() {}
+          }
+          ''')
+          p = Path('lib/services/discord_rpc.dart')
+          original = p.read_text()
+          # Preserve the pure address helper for any callers.
+          start = original.index('  static bool isAddressInLocalAddressRange')
+          end = original.index('  static (String?, String)', start)
+          p.write_text('''
+          class DiscordRpc {
+            static void initialize() {}
+            static Future<void> start() async {}
+            static Future<void> stop({bool force = false}) async {}
+            static Future<void> updateRPC() async {}
+          ''' + original[start:end] + '\n}\n')
+          # Web storage is new and isolated from native databases. Map schema
+          # IDs into exactly representable positive 52-bit integers consistently.
+          mask = (1 << 52) - 1
+          ids = {}
+          for name in ('lib/models/finamp_models.g.dart',
+                       'lib/services/downloads_service_backend.g.dart'):
+              p = Path(name)
+              def safe_id(m):
+                  n = int(m.group(1))
+                  if abs(n) <= mask:
+                      return m.group(0)
+                  mapped = n & mask
+                  assert mapped and (mapped not in ids or ids[mapped] == n), 'schema ID collision'
+                  ids[mapped] = n
+                  return 'id: ' + str(mapped)
+              p.write_text(re.sub(r'\bid: (-?\d+)\b', safe_id, p.read_text()))
+          # Use exact FNV-1a arithmetic, folding into a web-safe ID only at
+          # the end. This preserves deterministic keys within browser storage.
+          replacement = '''static int _fastHash(String string) {
+              var hash = BigInt.parse('cbf29ce484222325', radix: 16);
+              final prime = BigInt.parse('100000001b3', radix: 16);
+              final mask64 = (BigInt.one << 64) - BigInt.one;
+              for (final codeUnit in string.codeUnits) {
+                hash = ((hash ^ BigInt.from(codeUnit >> 8)) * prime) & mask64;
+                hash = ((hash ^ BigInt.from(codeUnit & 0xff)) * prime) & mask64;
+              }
+              return (hash & ((BigInt.one << 52) - BigInt.one)).toInt();
+            }'''
+          for name in ('lib/models/finamp_models.dart',
+                       'lib/services/downloads_service_backend.dart'):
+              p = Path(name)
+              s, n = re.subn(r'static int _fastHash\(String string\) \{.*?\n  \}', replacement, p.read_text(), flags=re.S)
+              assert n == 1, name
+              p.write_text(s)
+          print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
+          PY
+      - name: Compile adapted Finamp for web
         shell: bash
         run: |
           set -o pipefail
