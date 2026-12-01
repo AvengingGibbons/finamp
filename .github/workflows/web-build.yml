@@ -353,7 +353,101 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          flutter build web --release --base-href /finamp/ --no-pub --no-wasm-dry-run --source-maps 2>&1 | tee web-build.log
+          flutter build web --release --base-href /finamp/ --no-pub --no-wasm-dry-run --no-web-resources-cdn --source-maps 2>&1 | tee web-build.log
+      - name: Package installable offline PWA
+        shell: bash
+        run: |
+          python3 -m pip install --quiet --break-system-packages Pillow
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, hashlib, shutil, re
+          from urllib.parse import quote
+          root = Path('build/web')
+          manifest = {
+              'id': './', 'name': 'Finamp Web', 'short_name': 'Finamp',
+              'start_url': './', 'scope': './', 'display': 'standalone',
+              'background_color': '#000B25', 'theme_color': '#000B25',
+              'description': 'Finamp Jellyfin music player',
+              'icons': [
+                  {'src': 'icons/Icon-192.png', 'sizes': '192x192', 'type': 'image/png'},
+                  {'src': 'icons/Icon-512.png', 'sizes': '512x512', 'type': 'image/png'}
+              ]
+          }
+          from PIL import Image
+          icon = Image.open('assets/icon/icon_combined.png').convert('RGBA')
+          (root/'icons').mkdir(exist_ok=True)
+          for size in (192, 512, 180):
+              icon.resize((size,size), Image.Resampling.LANCZOS).save(root/f'icons/Icon-{size}.png')
+          (root/'manifest.json').write_text(json.dumps(manifest, indent=2))
+          html = root/'index.html'
+          s = html.read_text()
+          s = re.sub(r'<link[^>]+rel=["\x27]apple-touch-icon["\x27][^>]*>', '', s, flags=re.I)
+          s = re.sub(r'<meta[^>]+name=["\x27]apple-mobile-web-app-title["\x27][^>]*>', '', s, flags=re.I)
+          s = re.sub(r'<title>.*?</title>', '<title>Finamp Web</title>', s, flags=re.S)
+          s = s.replace('</head>', '''
+            <meta name="apple-mobile-web-app-title" content="Finamp">
+            <meta name="theme-color" content="#000B25">
+            <link rel="apple-touch-icon" href="icons/Icon-180.png">
+            <script>
+              if ('serviceWorker' in navigator) {
+                window.finampOfflineReady = navigator.serviceWorker.register('finamp-offline.js')
+                  .then(() => navigator.serviceWorker.ready)
+                  .then(() => { console.log('FINAMP_OFFLINE_READY'); return true; })
+                  .catch(e => { console.warn('Offline setup failed', e); return false; });
+              }
+            </script>
+          </head>''')
+          html.write_text(s)
+          # Precache only static app files. Never cache requests to Jellyfin,
+          # authenticated media, user data or API responses.
+          files = sorted(p for p in root.rglob('*') if p.is_file()
+                         and p.suffix != '.map'
+                         and p.name not in ('finamp-offline.js','flutter_service_worker.js','.last_build_id'))
+          digest = hashlib.sha256()
+          for p in files:
+              digest.update(p.relative_to(root).as_posix().encode())
+              digest.update(p.read_bytes())
+          version = digest.hexdigest()[:20]
+          paths = [quote(p.relative_to(root).as_posix(), safe='/') for p in files]
+          worker = '''
+          const PREFIX = 'finamp-shell-v1-';
+          const CACHE = PREFIX + VERSION;
+          const ROOT = new URL(self.registration.scope);
+          const FILES = new Set(ASSETS.map(p => new URL(p, ROOT).href));
+          const INDEX = new URL('index.html', ROOT).href;
+          self.addEventListener('install', event => {
+            event.waitUntil((async () => {
+              const cache = await caches.open(CACHE);
+              const urls = [...FILES];
+              for(let i=0;i<urls.length;i+=8) {
+                await cache.addAll(urls.slice(i,i+8).map(url => new Request(url,{cache:'reload',credentials:'omit'})));
+              }
+              await self.skipWaiting();
+            })());
+          });
+          self.addEventListener('activate', event => {
+            event.waitUntil((async () => {
+              for(const name of await caches.keys()) {
+                if(name.startsWith(PREFIX) && name!==CACHE) await caches.delete(name);
+              }
+              await self.clients.claim();
+            })());
+          });
+          self.addEventListener('fetch', event => {
+            if(event.request.method!=='GET') return;
+            const url = new URL(event.request.url);
+            if(url.origin!==ROOT.origin || !url.pathname.startsWith(ROOT.pathname)) return;
+            const exact = new URL(url.pathname, ROOT).href;
+            if(event.request.mode==='navigate') {
+              event.respondWith(caches.open(CACHE).then(c => c.match(INDEX)).then(r => r || fetch(event.request)));
+            } else if(FILES.has(exact)) {
+              event.respondWith(caches.open(CACHE).then(c => c.match(exact)).then(r => r || fetch(event.request)));
+            }
+          });
+          '''
+          (root/'finamp-offline.js').write_text('const VERSION = '+json.dumps(version)+';\nconst ASSETS = '+json.dumps(paths)+';\n'+worker)
+          print('PWA app shell:',len(files),'files,',sum(p.stat().st_size for p in files),'bytes uncompressed')
+          PY
       - name: Upload compiler log
         if: always()
         uses: actions/upload-artifact@v6
@@ -402,6 +496,16 @@ jobs:
               await page.waitForTimeout(10000);
               await page.screenshot({path:'browser-report/startup.png'});
               if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
+              await page.waitForFunction(() => !!navigator.serviceWorker.controller, {timeout: 90000});
+              started = false; failed = false;
+              await page.context().setOffline(true);
+              await page.reload({waitUntil:'domcontentloaded'});
+              for(let i=0; i<45 && !started && !failed; i++) await page.waitForTimeout(1000);
+              await page.waitForTimeout(3000);
+              await page.screenshot({path:'browser-report/offline-startup.png'});
+              if (!started || failed) throw new Error('Finamp failed offline startup test');
+              log('FINAMP_OFFLINE_STARTUP_OK');
+              await page.context().setOffline(false);
             } finally {
               fs.writeFileSync('browser-report/console.txt', logs.join('\n'));
               await browser.close();
