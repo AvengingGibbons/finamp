@@ -349,6 +349,13 @@ jobs:
           p.write_text(s)
           print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
           PY
+      - name: Configure single Flutter bootstrap
+        run: |
+          cat > web/flutter_bootstrap.js <<'JS'
+          {{flutter_js}}
+          {{flutter_build_config}}
+          _flutter.loader.load({config: {canvasKitBaseUrl: "canvaskit/"}});
+          JS
       - name: Compile adapted Finamp for web
         shell: bash
         run: |
@@ -363,6 +370,7 @@ jobs:
           import json, hashlib, shutil, re
           from urllib.parse import quote
           root = Path('build/web')
+          (root/'flutter_service_worker.js').unlink(missing_ok=True)
           manifest = {
               'id': './', 'name': 'Finamp Web', 'short_name': 'Finamp',
               'start_url': './', 'scope': './', 'display': 'standalone',
@@ -389,12 +397,14 @@ jobs:
             <meta name="theme-color" content="#000B25">
             <link rel="apple-touch-icon" href="icons/Icon-180.png">
             <script>
+              window.addEventListener('load', () => {
               if ('serviceWorker' in navigator) {
                 window.finampOfflineReady = navigator.serviceWorker.register('finamp-offline.js')
                   .then(() => navigator.serviceWorker.ready)
                   .then(() => { console.log('FINAMP_OFFLINE_READY'); return true; })
                   .catch(e => { console.warn('Offline setup failed', e); return false; });
               }
+              }, {once:true});
             </script>
           </head>''')
           html.write_text(s)
@@ -496,7 +506,7 @@ jobs:
               await page.waitForTimeout(10000);
               await page.screenshot({path:'browser-report/startup.png'});
               if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
-              await page.waitForFunction(() => !!navigator.serviceWorker.controller, {timeout: 90000});
+              await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/finamp-offline.js'), null, {timeout: 90000});
               started = false; failed = false;
               await page.context().setOffline(true);
               await page.reload({waitUntil:'domcontentloaded'});
