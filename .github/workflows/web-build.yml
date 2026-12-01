@@ -164,6 +164,169 @@ jobs:
           p = Path('web/index.html')
           s = p.read_text().replace('<html>', '<html lang="en-GB">', 1)
           p.write_text(s)
+          # Streaming-only browser storage: retain settings/account via Hive,
+          # expose read-only empty download collections. Never simulate a
+          # successful offline download or discard a write silently.
+          Path('lib/services/web_storage.dart').write_text('''
+          import 'dart:async';
+          import 'package:hive_ce/hive.dart';
+          import 'package:isar/isar.dart';
+          import '../models/finamp_models.dart';
+          import 'downloads_service_backend.dart';
+
+          class WebStorage extends Isar {
+            WebStorage(Box<FinampUser> users, Box<dynamic> extras) : super('finamp_web') {
+              final user = _BrowserCollection<FinampUser>(this, FinampUserSchema, users: users, extras: extras);
+              attachCollections({
+                FinampUser: user,
+                DownloadItem: _BrowserCollection<DownloadItem>(this, DownloadItemSchema),
+                DownloadedLyrics: _BrowserCollection<DownloadedLyrics>(this, DownloadedLyricsSchema),
+                IsarTaskData: _BrowserCollection<IsarTaskData>(this, IsarTaskDataSchema),
+              });
+            }
+            @override
+            String? get directory => null;
+            @override
+            T txnSync<T>(T Function() callback) => callback();
+            @override
+            T writeTxnSync<T>(T Function() callback, {bool silent = false}) => callback();
+            @override
+            Future<T> writeTxn<T>(Future<T> Function() callback, {bool silent = false}) => callback();
+            @override
+            dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+          }
+
+          class _BrowserCollection<T> extends IsarCollection<T> {
+            @override
+            final Isar isar;
+            @override
+            final CollectionSchema<T> schema;
+            final Box<FinampUser>? users;
+            final Box<dynamic>? extras;
+            final _changes = StreamController<void>.broadcast();
+            _BrowserCollection(this.isar, this.schema, {this.users, this.extras});
+            T? get _user {
+              final user = users?.get('current');
+              if (user != null) {
+                final headers = extras?.get('headers');
+                if (headers is Map) user.customHeaders = Map<String,String>.from(headers);
+              }
+              return user as T?;
+            }
+            List<T> get rows => [if (_user != null) _user!];
+            @override
+            List<T?> getAllSync(List<Id> ids) => ids.map((id) => id == 0 ? _user : null).toList();
+            @override
+            Future<List<T?>> getAll(List<Id> ids) async => getAllSync(ids);
+            @override
+            List<Id> putAllSync(List<T> objects, {bool saveLinks = true}) {
+              if (users == null) throw UnsupportedError('Offline downloads are not supported in Finamp Web.');
+              for (final object in objects) {
+                final user = object as FinampUser;
+                unawaited(users!.put('current', user));
+                unawaited(extras!.put('headers', user.customHeaders));
+              }
+              _changes.add(null);
+              return objects.map((_) => 0).toList();
+            }
+            @override
+            Future<List<Id>> putAll(List<T> objects) async => putAllSync(objects);
+            @override
+            bool deleteSync(Id id) {
+              if (users == null || id != 0 || _user == null) return false;
+              unawaited(users!.delete('current'));
+              unawaited(extras!.delete('headers'));
+              _changes.add(null);
+              return true;
+            }
+            @override
+            int countSync() => rows.length;
+            @override
+            Future<int> count() async => countSync();
+            @override
+            Stream<void> watchLazy({bool fireImmediately = false}) async* {
+              if (fireImmediately) yield null;
+              yield* _changes.stream;
+            }
+            @override
+            Stream<void> watchObjectLazy(Id id, {bool fireImmediately = false}) => watchLazy(fireImmediately: fireImmediately);
+            @override
+            Stream<T?> watchObject(Id id, {bool fireImmediately = false}) =>
+                watchLazy(fireImmediately: fireImmediately).map((_) => getSync(id));
+            @override
+            Query<R> buildQuery<R>({
+              List<WhereClause> whereClauses = const [], bool whereDistinct = false,
+              Sort whereSort = Sort.asc, FilterOperation? filter,
+              List<SortProperty> sortBy = const [], List<DistinctProperty> distinctBy = const [],
+              int? offset, int? limit, String? property,
+            }) => _BrowserQuery<R>(isar, () => property == null ? rows.cast<R>() : <R>[], _changes.stream);
+            @override
+            dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+          }
+
+          class _BrowserQuery<T> extends Query<T> {
+            @override
+            final Isar isar;
+            final List<T> Function() rows;
+            final Stream<void> changes;
+            _BrowserQuery(this.isar, this.rows, this.changes);
+            @override
+            List<T> findAllSync() => rows();
+            @override
+            Future<List<T>> findAll() async => rows();
+            @override
+            T? findFirstSync() => rows().firstOrNull;
+            @override
+            Future<T?> findFirst() async => findFirstSync();
+            @override
+            R? aggregateSync<R>(AggregationOp op) {
+              if (op == AggregationOp.count) return rows().length as R;
+              if (op == AggregationOp.isEmpty) return (rows().isEmpty ? 1 : 0) as R;
+              return null;
+            }
+            @override
+            Future<R?> aggregate<R>(AggregationOp op) async => aggregateSync<R>(op);
+            @override
+            Stream<void> watchLazy({bool fireImmediately = false}) async* {
+              if (fireImmediately) yield null;
+              yield* changes;
+            }
+            @override
+            Stream<List<T>> watch({bool fireImmediately = false}) =>
+                watchLazy(fireImmediately: fireImmediately).map((_) => rows());
+            @override
+            dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+          }
+          ''')
+          p = Path('lib/main.dart')
+          s = p.read_text()
+          s = "import 'services/web_storage.dart';\n" + s
+          a = s.index('  final isar = await Isar.open(', s.index('Future<void> setupHive()'))
+          b = s.index('  GetIt.instance.registerSingleton(isar);', a)
+          s = s[:a] + '''  final webUsers = await Hive.openBox<FinampUser>('WebUsers');
+            final webExtras = await Hive.openBox<dynamic>('WebUserExtras');
+            final Isar isar = WebStorage(webUsers, webExtras);
+          ''' + s[b:]
+          a = s.index('Future<void> _setupDownloadsHelper() async {')
+          b = s.index('Future<void> _setupPlayOnService()', a)
+          s = s[:a] + '''Future<void> _setupDownloadsHelper() async {
+            await Future.wait(FinampSettingsHelper.finampSettings.downloadLocationsMap.values.map((element) => element.updateCurrentPath()));
+            GetIt.instance.registerSingleton(DownloadsService());
+          }
+
+          ''' + s[b:]
+          s = s.replace('  await initImageCache();', '  if (!kIsWeb) await initImageCache();')
+          p.write_text(s)
+          p = Path('lib/services/finamp_user_helper.dart')
+          s = p.read_text().replace('_isar.finampUsers.filter().idEqualTo(id).deleteAllSync();',
+                                    'if (_isar.finampUsers.getSync(0)?.id == id) _isar.finampUsers.deleteSync(0);')
+          p.write_text(s)
+          p = Path('lib/services/downloads_service.dart')
+          s = p.read_text()
+          s = s.replace('    FileDownloader().addTaskQueue(downloadTaskQueue);', '    return;\\n    FileDownloader().addTaskQueue(downloadTaskQueue);'.replace('\\n','\n'))
+          s = s.replace('Future<void> startQueues() async {', 'Future<void> startQueues() async {\n    return;')
+          s = s.replace('void restartDownloads() {', 'void restartDownloads() {\n    return;')
+          p.write_text(s)
           print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
           PY
       - name: Compile adapted Finamp for web
