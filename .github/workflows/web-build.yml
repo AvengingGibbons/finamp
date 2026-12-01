@@ -327,6 +327,26 @@ jobs:
           s = s.replace('Future<void> startQueues() async {', 'Future<void> startQueues() async {\n    return;')
           s = s.replace('void restartDownloads() {', 'void restartDownloads() {\n    return;')
           p.write_text(s)
+          # Browsers cannot create UDP sockets for Jellyfin discovery.
+          # Leave manual server entry available in the original login UI.
+          Path('lib/services/server_client_discovery_service.dart').write_text('''
+          import 'package:finamp/models/jellyfin_models.dart';
+
+          class JellyfinServerClientDiscovery {
+            bool isDiscovering = false;
+            bool isAdvertising = false;
+            void discoverServers(void Function(ClientDiscoveryResponse response) onServerFound) {}
+            void advertiseServer() {}
+            void stopDiscovery() {}
+            void stopAdvertising() {}
+            void dispose() {}
+          }
+          ''')
+          # Native remote-control websocket transport is not available on web.
+          p = Path('lib/services/playon_service.dart')
+          s = p.read_text().replace('Future<void> startListener() async {',
+                                    'Future<void> startListener() async {\n    return;')
+          p.write_text(s)
           print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
           PY
       - name: Compile adapted Finamp for web
@@ -372,14 +392,14 @@ jobs:
               const s = m.text();
               log('console ' + m.type() + ': ' + s);
               if(s.includes('FINAMP_STARTUP_OK')) started = true;
-              if(s.includes('FINAMP_STARTUP_ERROR')) failed = true;
+              if(s.includes('FINAMP_STARTUP_ERROR') || m.type() === 'error') failed = true;
             });
             page.on('pageerror', e => {failed = true; log('pageerror: ' + e.stack);});
             page.on('requestfailed', req => log('requestfailed: ' + req.url() + ' ' + req.failure()?.errorText));
             try {
               await page.goto('http://127.0.0.1:8765/finamp/', {waitUntil:'domcontentloaded'});
               for(let i=0; i<45 && !started && !failed; i++) await page.waitForTimeout(1000);
-              await page.waitForTimeout(2500);
+              await page.waitForTimeout(10000);
               await page.screenshot({path:'browser-report/startup.png'});
               if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
             } finally {
@@ -396,3 +416,30 @@ jobs:
           name: browser-report
           path: browser-report
           if-no-files-found: ignore
+
+      - name: Prepare public website artifact
+        if: github.ref == 'refs/heads/web-port'
+        run: |
+          mkdir -p pages-site
+          cp -a build/web/. pages-site/
+          find pages-site -name '*.map' -delete
+          touch pages-site/.nojekyll
+      - name: Upload GitHub Pages artifact
+        if: github.ref == 'refs/heads/web-port'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages-site
+  deploy:
+    if: github.ref == 'refs/heads/web-port'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Finamp Web
+        id: deployment
+        uses: actions/deploy-pages@v4
