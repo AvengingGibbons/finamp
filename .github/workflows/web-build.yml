@@ -471,24 +471,73 @@ jobs:
           name: finamp-web
           path: build/web
 
+      - name: Package iPhone localhost edition
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          src=Path('build/web')
+          dst=Path('build/localhost')
+          shutil.copytree(src,dst,ignore=shutil.ignore_patterns('*.map','.last_build_id'))
+          p=dst/'index.html'
+          s=p.read_text()
+          assert '<base href="/finamp/">' in s
+          s=s.replace('<base href="/finamp/">','<base href="/">')
+          # Show useful diagnostics instead of a blank page if Flutter cannot load.
+          diagnostic = '''
+          <div id="finamp-startup" style="position:fixed;inset:0;z-index:2147483647;display:grid;place-content:center;padding:24px;background:#000b25;color:white;font:16px system-ui;text-align:center">
+            <strong>Finamp Web</strong><p id="finamp-status">Loading application...</p>
+          </div>
+          <script>
+          (() => {
+            const status = document.getElementById('finamp-status');
+            const screen = document.getElementById('finamp-startup');
+            const show = message => { if(screen.isConnected) status.textContent = message; };
+            const originalLog = console.log.bind(console);
+            console.log = (...args) => {
+              originalLog(...args);
+              const msg = args.map(String).join(' ');
+              if(msg.includes('FINAMP_STARTUP_OK')) screen.remove();
+              else if(msg.includes('FINAMP_STARTUP_ERROR') || msg.includes('FINAMP_STAGE:')) show(msg);
+            };
+            addEventListener('error', event => show(event.message || ('Resource failed: '+(event.target.src || event.target.href || 'unknown'))), true);
+            addEventListener('unhandledrejection', event => show(String(event.reason)));
+            setTimeout(() => {if(screen.isConnected) show(status.textContent+' — Check the server folder, or reopen this page while the local server is running.');}, 30000);
+          })();
+          </script>
+          '''
+          s=s.replace('<body>','<body>'+diagnostic,1)
+          p.write_text(s)
+          p=dst/'finamp-offline.js'
+          p.write_text(p.read_text().replace("finamp-shell-v1-","finamp-local-shell-v1-"))
+          print('Localhost edition ready; serve this folder directly as website root.')
+          PY
+      - name: Upload localhost edition
+        uses: actions/upload-artifact@v6
+        with:
+          name: finamp-localhost
+          path: build/localhost
+
       - name: Test browser startup
         id: smoke
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/finamp-test" browser-report
           npm install --prefix "$RUNNER_TEMP/finamp-test" playwright@1.51.1
-          "$RUNNER_TEMP/finamp-test/node_modules/.bin/playwright" install --with-deps chromium
+          "$RUNNER_TEMP/finamp-test/node_modules/.bin/playwright" install --with-deps chromium webkit
           mkdir -p "$RUNNER_TEMP/finamp-site"
           ln -s "$PWD/build/web" "$RUNNER_TEMP/finamp-site/finamp"
           python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/finamp-site" > browser-report/http.log 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
           cat > "$RUNNER_TEMP/finamp-test/smoke.cjs" <<'JS'
-          const { chromium, devices } = require('playwright');
+          const { chromium, webkit, devices } = require('playwright');
           const fs = require('fs');
           (async () => {
-            const browser = await chromium.launch({headless:true});
-            const page = await browser.newPage({...devices['iPhone 13'], defaultBrowserType:'chromium', locale:'en-GB'});
+            const engine = process.env.FINAMP_BROWSER || 'chromium';
+            const browser = await (engine==='webkit' ? webkit : chromium).launch({headless:true});
+            const page = await browser.newPage({...devices['iPhone 13'], defaultBrowserType:engine, locale:'en-GB'});
             const logs = [];
             let started = false, failed = false;
             function log(s) { logs.push(s); console.log(s); }
@@ -501,10 +550,10 @@ jobs:
             page.on('pageerror', e => {failed = true; log('pageerror: ' + e.stack);});
             page.on('requestfailed', req => log('requestfailed: ' + req.url() + ' ' + req.failure()?.errorText));
             try {
-              await page.goto('http://127.0.0.1:8765/finamp/', {waitUntil:'domcontentloaded'});
+              await page.goto(process.env.FINAMP_URL || 'http://127.0.0.1:8765/finamp/', {waitUntil:'domcontentloaded'});
               for(let i=0; i<45 && !started && !failed; i++) await page.waitForTimeout(1000);
               await page.waitForTimeout(10000);
-              await page.screenshot({path:'browser-report/startup.png'});
+              await page.screenshot({path:'browser-report/'+engine+'-startup.png'});
               if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
               await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/finamp-offline.js'), null, {timeout: 90000});
               started = false; failed = false;
@@ -512,17 +561,24 @@ jobs:
               await page.reload({waitUntil:'domcontentloaded'});
               for(let i=0; i<45 && !started && !failed; i++) await page.waitForTimeout(1000);
               await page.waitForTimeout(3000);
-              await page.screenshot({path:'browser-report/offline-startup.png'});
+              await page.screenshot({path:'browser-report/'+engine+'-offline-startup.png'});
               if (!started || failed) throw new Error('Finamp failed offline startup test');
               log('FINAMP_OFFLINE_STARTUP_OK');
               await page.context().setOffline(false);
             } finally {
-              fs.writeFileSync('browser-report/console.txt', logs.join('\n'));
+              fs.writeFileSync('browser-report/'+engine+'-console.txt', logs.join('\n'));
               await browser.close();
             }
           })().catch(e=>{console.error(e);process.exitCode=1;});
           JS
           node "$RUNNER_TEMP/finamp-test/smoke.cjs"
+      - name: Test localhost edition in WebKit
+        shell: bash
+        run: |
+          python3 -m http.server 8766 --bind 127.0.0.1 --directory "$PWD/build/localhost" > browser-report/localhost-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          FINAMP_BROWSER=webkit FINAMP_URL=http://127.0.0.1:8766/ node "$RUNNER_TEMP/finamp-test/smoke.cjs"
       - name: Upload browser diagnostics
         if: always()
         uses: actions/upload-artifact@v6
