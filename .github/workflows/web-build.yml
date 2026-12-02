@@ -614,8 +614,8 @@ jobs:
               const end = Math.min(channels[0].length, Math.max(0, Math.floor(time*sampleRate)));
               const start = Math.max(0,end-Math.floor(sampleRate*0.055));
               if (end-start < 32) return zeros();
-              const a = 1-Math.exp(-2*Math.PI*180/sampleRate);
-              const b = 1-Math.exp(-2*Math.PI*2500/sampleRate);
+              const a = 1-Math.exp(-2*Math.PI*200/sampleRate);
+              const b = 1-Math.exp(-2*Math.PI*800/sampleRate);
               let power=[0,0,0];
               for (const data of channels) {
                 let lo=0, upper=0;
@@ -894,7 +894,7 @@ jobs:
               const spectrum = await page.evaluate(() => {
                 const rate=22050, count=rate;
                 const tone = (frequency, amp=0.06) => Float32Array.from({length:count},(_,i)=>amp*Math.sin(2*Math.PI*frequency*i/rate));
-                return [80,1000,6500].map(f=>globalThis.finampMeasureBands([tone(f)],rate,0.5))
+                return [80,400,2000].map(f=>globalThis.finampMeasureBands([tone(f)],rate,0.5))
                   .concat([globalThis.finampMeasureBands([new Float32Array(count)],rate,0.5)]);
               });
               if (spectrum.slice(0,3).some((row,i)=>row[i] <= Math.max(...row.filter((_,j)=>j!==i))) || spectrum[3].some(n=>n!==0)) {
