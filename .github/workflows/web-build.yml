@@ -443,11 +443,187 @@ jobs:
           s = s.replace('content: Text(errorText),', 'content: SingleChildScrollView(child: SelectableText(errorText)),', 1)
           p.write_text(s)
           PY
+      - name: Replace decorative playback bars with measured audio spectrum
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse, unquote
+          import json
+          config = Path('.dart_tool/package_config.json').resolve()
+          entry = next(x for x in json.loads(config.read_text())['packages'] if x['name'] == 'just_audio_web')
+          root = Path(unquote(urlparse(urljoin(config.as_uri(), entry['rootUri'])).path))
+          p = root/'lib/just_audio_web.dart'
+          s = p.read_text()
+          marker = '/// The web implementation of [JustAudioPlatform].'
+          assert marker in s
+          s = s.replace(marker, "@JS('finampRegisterAudioElement')\nexternal void finampRegisterAudioElement(HTMLAudioElement element);\n\n" + marker, 1)
+          marker = '  Html5AudioPlayer({required String id}) : super(id: id) {'
+          assert marker in s
+          s = s.replace(marker, marker+'\n    finampRegisterAudioElement(_audioElement);', 1)
+          p.write_text(s)
+          p = Path('lib/components/AlbumScreen/track_list_tile.dart')
+          s = p.read_text()
+          assert 'package:mini_music_visualizer/mini_music_visualizer.dart' in s
+          s = s.replace("package:mini_music_visualizer/mini_music_visualizer.dart", "package:finamp/components/measured_music_visualizer.dart")
+          s = s.replace('MiniMusicVisualizer(', 'MeasuredMusicVisualizer(')
+          p.write_text(s)
+          Path('lib/components/measured_music_visualizer.dart').write_text('''
+          import 'dart:async';
+          import 'dart:js_interop';
+          import 'package:flutter/material.dart';
+
+          @JS('finampAudioLevels')
+          external JSArray<JSNumber> _audioLevels();
+
+          class MeasuredMusicVisualizer extends StatefulWidget {
+            const MeasuredMusicVisualizer({super.key, required this.animate,
+              required this.color, required this.width, required this.height,
+              required this.radius});
+            final bool animate;
+            final Color color;
+            final double width, height, radius;
+            @override
+            State<MeasuredMusicVisualizer> createState() => _MeasuredMusicVisualizerState();
+          }
+
+          class _MeasuredMusicVisualizerState extends State<MeasuredMusicVisualizer> {
+            Timer? _timer;
+            List<double> _levels = [0, 0, 0];
+            @override
+            void initState() {
+              super.initState();
+              _timer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+                if (!mounted || !widget.animate) return;
+                List<double> next;
+                try {
+                  next = _audioLevels().toDart.map((n) => n.toDartDouble.clamp(0.0, 1.0).toDouble()).toList();
+                } catch (_) {
+                  next = [0, 0, 0];
+                }
+                if (next.length != 3) return;
+                if (next.every((n) => n == 0) && _levels.every((n) => n == 0)) return;
+                setState(() {
+                  _levels = List.generate(3, (i) {
+                    final weight = next[i] > _levels[i] ? 0.75 : 0.40;
+                    return _levels[i] + (next[i] - _levels[i]) * weight;
+                  });
+                });
+              });
+            }
+            @override
+            void dispose() {
+              _timer?.cancel();
+              super.dispose();
+            }
+            @override
+            Widget build(BuildContext context) => SizedBox(
+              width: widget.width * 3 + 6,
+              height: widget.height,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: List.generate(3, (i) => Container(
+                  width: widget.width,
+                  height: 2 + (widget.height - 2) * (widget.animate ? _levels[i] : 0),
+                  decoration: BoxDecoration(color: widget.color,
+                    borderRadius: BorderRadius.circular(widget.radius)),
+                )),
+              ),
+            );
+          }
+          ''')
+          PY
       - name: Configure single Flutter bootstrap
         run: |
           cat > web/flutter_bootstrap.js <<'JS'
           {{flutter_js}}
           {{flutter_build_config}}
+          // Separate, bounded, in-memory analysis: never reroute or mute
+          // the real HTML audio element. CORS/codec failures leave bars idle.
+          (() => {
+            let player = null, url = '', samples = null, controller = null, rate = 22050;
+            const limit = 24 * 1024 * 1024;
+            const zeros = () => [0,0,0];
+            function reset() {
+              controller?.abort();
+              controller = null;
+              samples = null;
+              url = '';
+            }
+            globalThis.finampRegisterAudioElement = element => {
+              if (element !== player) { reset(); player = element; }
+            };
+            async function analyse(src, signal) {
+              const response = await fetch(src, {signal, credentials:'omit', cache:'no-store'});
+              if (!response.ok) throw new Error('audio analysis unavailable');
+              const type = response.headers.get('content-type') || '';
+              if (/mpegurl|dash\\+xml/i.test(type) || /\\.m3u8(?:$|\\?)/i.test(src)) throw new Error('adaptive stream');
+              if (Number(response.headers.get('content-length')) > limit) throw new Error('track too large');
+              const reader = response.body?.getReader();
+              if (!reader) throw new Error('stream reader unavailable');
+              const chunks = [];
+              let size = 0;
+              try {
+                while (true) {
+                  const {done,value} = await reader.read();
+                  if (done) break;
+                  size += value.byteLength;
+                  if (size > limit) throw new Error('track too large');
+                  chunks.push(value);
+                }
+              } finally { await reader.cancel().catch(()=>{}); }
+              if (signal.aborted) return;
+              const bytes = new Uint8Array(size);
+              let offset = 0;
+              for (const chunk of chunks) { bytes.set(chunk,offset); offset += chunk.length; }
+              const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
+              if (!Offline) throw new Error('decoder unavailable');
+              const decoded = await new Offline(1,1,22050).decodeAudioData(bytes.buffer);
+              if (signal.aborted) return;
+              if (decoded.duration > 900) throw new Error('track too long');
+              rate = decoded.sampleRate;
+              samples = Array.from({length: Math.min(2,decoded.numberOfChannels)}, (_,i)=>decoded.getChannelData(i));
+            }
+            function bands(channels, sampleRate, time) {
+              const end = Math.min(channels[0].length, Math.max(0, Math.floor(time*sampleRate)));
+              const start = Math.max(0,end-Math.floor(sampleRate*0.055));
+              if (end-start < 32) return zeros();
+              const a = 1-Math.exp(-2*Math.PI*180/sampleRate);
+              const b = 1-Math.exp(-2*Math.PI*2500/sampleRate);
+              let power=[0,0,0];
+              for (const data of channels) {
+                let lo=0, upper=0;
+                for(let i=start;i<end;i++) {
+                  const x=data[i]; lo+=a*(x-lo); upper+=b*(x-upper);
+                  power[0]+=lo*lo;
+                  power[1]+=(upper-lo)**2;
+                  power[2]+=(x-upper)**2;
+                }
+              }
+              return power.map(p=>{
+                const rms=Math.sqrt(p/((end-start)*channels.length));
+                return Math.max(0,Math.min(1,(20*Math.log10(Math.max(rms,1e-8))+55)/47));
+              });
+            }
+            globalThis.finampMeasureBands = bands;
+            globalThis.finampAudioLevels = () => {
+              if (!player || player.paused || player.ended || !player.currentSrc) return zeros();
+              const src=player.currentSrc;
+              if (src !== url) {
+                reset();
+                url=src;
+                if (/^https?:/i.test(src) && !/\\.m3u8(?:$|\\?)/i.test(src)) {
+                  controller=new AbortController();
+                  const job=controller;
+                  analyse(src,job.signal).catch(()=>{
+                    if(controller===job && !job.signal.aborted) console.info('FINAMP_AUDIO_ANALYSIS_UNAVAILABLE');
+                  });
+                }
+              }
+              if (!samples || player.readyState < 2 || player.muted || player.volume===0) return zeros();
+              return bands(samples,rate,player.currentTime);
+            };
+          })();
           _flutter.loader.load({config: {canvasKitBaseUrl: "canvaskit/"}});
           JS
       - name: Compile adapted Finamp for web
