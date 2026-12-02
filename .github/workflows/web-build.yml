@@ -557,7 +557,7 @@ jobs:
               const response = await fetch(src, {signal, credentials:'omit', cache:'no-store'});
               if (!response.ok) throw new Error('audio analysis unavailable');
               const type = response.headers.get('content-type') || '';
-              if (/mpegurl|dash\\+xml/i.test(type) || /\\.m3u8(?:$|\\?)/i.test(src)) throw new Error('adaptive stream');
+              if (/mpegurl|dash\+xml/i.test(type) || /\.m3u8(?:$|\?)/i.test(src)) throw new Error('adaptive stream');
               if (Number(response.headers.get('content-length')) > limit) throw new Error('track too large');
               const reader = response.body?.getReader();
               if (!reader) throw new Error('stream reader unavailable');
@@ -612,7 +612,7 @@ jobs:
               if (src !== url) {
                 reset();
                 url=src;
-                if (/^https?:/i.test(src) && !/\\.m3u8(?:$|\\?)/i.test(src)) {
+                if (/^https?:/i.test(src) && !/\.m3u8(?:$|\?)/i.test(src)) {
                   controller=new AbortController();
                   const job=controller;
                   analyse(src,job.signal).catch(()=>{
@@ -857,6 +857,16 @@ jobs:
               await page.waitForTimeout(10000);
               await page.screenshot({path:'browser-report/'+engine+'-startup.png'});
               if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
+              const spectrum = await page.evaluate(() => {
+                const rate=22050, count=rate;
+                const tone = (frequency, amp=0.06) => Float32Array.from({length:count},(_,i)=>amp*Math.sin(2*Math.PI*frequency*i/rate));
+                return [80,1000,6500].map(f=>globalThis.finampMeasureBands([tone(f)],rate,0.5))
+                  .concat([globalThis.finampMeasureBands([new Float32Array(count)],rate,0.5)]);
+              });
+              if (spectrum.slice(0,3).some((row,i)=>row[i] <= Math.max(...row.filter((_,j)=>j!==i))) || spectrum[3].some(n=>n!==0)) {
+                throw new Error('Measured spectrum did not distinguish test tones: '+JSON.stringify(spectrum));
+              }
+              log('FINAMP_SPECTRUM_TEST_OK '+JSON.stringify(spectrum));
               if (engine==='webkit' && !logs.some(s=>s.includes('FINAMP_WASM_MIME_FALLBACK'))) throw new Error('Incorrect WASM MIME compatibility path was not exercised');
               await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/finamp-offline.js'), null, {timeout: 90000});
               started = false; failed = false;
