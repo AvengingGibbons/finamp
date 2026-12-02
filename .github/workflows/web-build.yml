@@ -387,6 +387,28 @@ jobs:
           p.write_text(s)
           print('Applied web audio loading and playback completer fixes')
           PY
+      - name: Expose playback error diagnostics
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('lib/components/global_snackbar.dart')
+          s = p.read_text()
+          before = '    // Only dedup NETWORK errors.'
+          after = '''    // Show the original throw-site stack for null-check failures.
+              // Stack frames contain function names and generated JS locations,
+              // not playback request bodies, credentials or track URLs.
+              if (errorText.contains("Null check operator used on a null value") && event is Error) {
+                final trace = event.stackTrace;
+                if (trace != null) {
+                  errorText += "\\n\\nWeb diagnostics:\\n" + trace.toString().split("\\n").take(20).join("\\n");
+                }
+              }
+              // Only dedup NETWORK errors.'''
+          assert before in s
+          s = s.replace(before, after, 1)
+          s = s.replace('content: Text(errorText),', 'content: SingleChildScrollView(child: SelectableText(errorText)),', 1)
+          p.write_text(s)
+          PY
       - name: Configure single Flutter bootstrap
         run: |
           cat > web/flutter_bootstrap.js <<'JS'
@@ -398,7 +420,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          flutter build web --release --base-href /finamp/ --no-pub --no-wasm-dry-run --no-web-resources-cdn --source-maps 2>&1 | tee web-build.log
+          flutter build web --release --base-href /finamp/ --no-pub --no-wasm-dry-run --no-web-resources-cdn --dart2js-optimization=O1 --source-maps 2>&1 | tee web-build.log
       - name: Package installable offline PWA
         shell: bash
         run: |
