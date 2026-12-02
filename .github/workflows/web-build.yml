@@ -496,7 +496,7 @@ jobs:
             @override
             void initState() {
               super.initState();
-              _timer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+              _timer = Timer.periodic(const Duration(milliseconds: 25), (_) {
                 if (!mounted || !widget.animate) return;
                 List<double> next;
                 try {
@@ -653,7 +653,9 @@ jobs:
               }
               if (!samples || player.readyState < 2 || player.muted || player.volume===0) return zeros();
               status = 'OK';
-              return bands(samples,rate,player.currentTime);
+              // Compensate for the trailing analysis window and display latency.
+              // Analysis is independent of playback and never changes its position.
+              return bands(samples,rate,player.currentTime + 0.075 * player.playbackRate);
             };
           })();
           _flutter.loader.load({config: {canvasKitBaseUrl: "canvaskit/"}});
