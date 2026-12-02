@@ -474,6 +474,8 @@ jobs:
 
           @JS('finampAudioLevels')
           external JSArray<JSNumber> _audioLevels();
+          @JS('finampAudioStatus')
+          external JSString _audioStatus();
 
           class MeasuredMusicVisualizer extends StatefulWidget {
             const MeasuredMusicVisualizer({super.key, required this.animate,
@@ -489,6 +491,8 @@ jobs:
           class _MeasuredMusicVisualizerState extends State<MeasuredMusicVisualizer> {
             Timer? _timer;
             List<double> _levels = [0, 0, 0];
+            List<double> _raw = [0, 0, 0];
+            String _status = 'INIT';
             @override
             void initState() {
               super.initState();
@@ -501,8 +505,11 @@ jobs:
                   next = [0, 0, 0];
                 }
                 if (next.length != 3) return;
-                if (next.every((n) => n == 0) && _levels.every((n) => n == 0)) return;
+                String status;
+                try { status = _audioStatus().toDart; } catch (_) { status = 'JS ERR'; }
                 setState(() {
+                  _raw = next;
+                  _status = status;
                   _levels = List.generate(3, (i) {
                     final weight = next[i] > _levels[i] ? 0.75 : 0.40;
                     return _levels[i] + (next[i] - _levels[i]) * weight;
@@ -516,7 +523,10 @@ jobs:
               super.dispose();
             }
             @override
-            Widget build(BuildContext context) => SizedBox(
+            Widget build(BuildContext context) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
               width: widget.width * 3 + 6,
               height: widget.height,
               child: Row(
@@ -529,7 +539,11 @@ jobs:
                     borderRadius: BorderRadius.circular(widget.radius)),
                 )),
               ),
-            );
+            ),
+            Text('LIVE '+_status, style: TextStyle(fontSize: 7, color: widget.color), maxLines: 1),
+            Text(_raw.map((v) => (v*100).round()).join('/'), style: TextStyle(fontSize: 8, color: widget.color), maxLines: 1),
+            ],
+          );
           }
           ''')
           PY
@@ -542,6 +556,9 @@ jobs:
           // the real HTML audio element. CORS/codec failures leave bars idle.
           (() => {
             let player = null, url = '', samples = null, controller = null, rate = 22050;
+            let status = 'INIT';
+            const elements = new Set();
+            globalThis.finampAudioStatus = () => status;
             const limit = 24 * 1024 * 1024;
             const zeros = () => [0,0,0];
             function reset() {
@@ -551,9 +568,14 @@ jobs:
               url = '';
             }
             globalThis.finampRegisterAudioElement = element => {
-              if (element !== player) { reset(); player = element; }
+              elements.add(element);
+              if (!player) { reset(); player = element; }
+              element.addEventListener('playing', () => {
+                if (element !== player) { reset(); player = element; }
+              });
             };
             async function analyse(src, signal) {
+              status = 'FETCH';
               const response = await fetch(src, {signal, credentials:'omit', cache:'no-store'});
               if (!response.ok) throw new Error('audio analysis unavailable');
               const type = response.headers.get('content-type') || '';
@@ -578,11 +600,13 @@ jobs:
               for (const chunk of chunks) { bytes.set(chunk,offset); offset += chunk.length; }
               const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
               if (!Offline) throw new Error('decoder unavailable');
+              status = 'DECODE';
               const decoded = await new Offline(1,1,22050).decodeAudioData(bytes.buffer);
               if (signal.aborted) return;
               if (decoded.duration > 900) throw new Error('track too long');
               rate = decoded.sampleRate;
               samples = Array.from({length: Math.min(2,decoded.numberOfChannels)}, (_,i)=>decoded.getChannelData(i));
+              status = 'OK';
             }
             function bands(channels, sampleRate, time) {
               const end = Math.min(channels[0].length, Math.max(0, Math.floor(time*sampleRate)));
@@ -607,7 +631,9 @@ jobs:
             }
             globalThis.finampMeasureBands = bands;
             globalThis.finampAudioLevels = () => {
-              if (!player || player.paused || player.ended || !player.currentSrc) return zeros();
+              const active = Array.from(elements).find(e => !e.paused && !e.ended && e.currentSrc);
+              if (active && active !== player) { reset(); player = active; }
+              if (!player || player.paused || player.ended || !player.currentSrc) { status = 'IDLE'; return zeros(); }
               const src=player.currentSrc;
               if (src !== url) {
                 reset();
@@ -615,12 +641,16 @@ jobs:
                 if (/^https?:/i.test(src) && !/\.m3u8(?:$|\?)/i.test(src)) {
                   controller=new AbortController();
                   const job=controller;
-                  analyse(src,job.signal).catch(()=>{
-                    if(controller===job && !job.signal.aborted) console.info('FINAMP_AUDIO_ANALYSIS_UNAVAILABLE');
+                  analyse(src,job.signal).catch(err=>{
+                    if(controller===job && !job.signal.aborted) {
+                      status = err.name === 'TypeError' ? 'NET ERR' : err.name === 'EncodingError' ? 'CODEC' : 'ERROR';
+                      console.info('FINAMP_AUDIO_ANALYSIS_UNAVAILABLE');
+                    }
                   });
-                }
+                } else { status = 'STREAM'; }
               }
               if (!samples || player.readyState < 2 || player.muted || player.volume===0) return zeros();
+              status = 'OK';
               return bands(samples,rate,player.currentTime);
             };
           })();
