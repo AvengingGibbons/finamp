@@ -523,27 +523,32 @@ jobs:
               super.dispose();
             }
             @override
-            Widget build(BuildContext context) => Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(
-              width: widget.width * 3 + 6,
-              height: widget.height,
+            Widget build(BuildContext context) => Tooltip(
+              message: 'Measured audio • '+_status+' • '+_raw.map((v) => (v*100).round()).join('/'),
               child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: List.generate(3, (i) => Container(
-                  width: widget.width,
-                  height: 2 + (widget.height - 2) * (widget.animate ? _levels[i] : 0),
-                  decoration: BoxDecoration(color: widget.color,
-                    borderRadius: BorderRadius.circular(widget.radius)),
-                )),
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: List.generate(3, (i) {
+                  final height = 2 + (widget.height - 2) * (widget.animate ? _levels[i] : 0);
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 1),
+                    child: SizedBox(
+                      width: widget.width,
+                      height: widget.height,
+                      child: Align(
+                        alignment: Alignment.bottomCenter,
+                        child: Container(
+                          height: height,
+                          decoration: BoxDecoration(
+                            color: widget.color,
+                            borderRadius: BorderRadius.circular(widget.radius < height / 2 ? widget.radius : height / 2),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }),
               ),
-            ),
-            Text('LIVE '+_status, style: TextStyle(fontSize: 7, color: widget.color), maxLines: 1),
-            Text(_raw.map((v) => (v*100).round()).join('/'), style: TextStyle(fontSize: 8, color: widget.color), maxLines: 1),
-            ],
-          );
+            );
           }
           ''')
           PY
