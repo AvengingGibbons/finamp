@@ -557,14 +557,26 @@ jobs:
               if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
               await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/finamp-offline.js'), null, {timeout: 90000});
               started = false; failed = false;
-              await page.context().setOffline(true);
+              // WebKit's network emulation can block navigation before the
+              // service worker handles it. Test real origin unavailability instead.
+              if (process.env.FINAMP_SERVER_PID) {
+                process.kill(Number(process.env.FINAMP_SERVER_PID), 'SIGTERM');
+                await page.waitForTimeout(500);
+                const origin = process.env.FINAMP_URL;
+                let reachable = false;
+                try { await fetch(origin, {signal: AbortSignal.timeout(3000)}); reachable = true; } catch (_) {}
+                if (reachable) throw new Error('Local origin is still reachable');
+                log('FINAMP_LOCAL_SERVER_STOPPED');
+              } else {
+                await page.context().setOffline(true);
+              }
               await page.reload({waitUntil:'domcontentloaded'});
               for(let i=0; i<45 && !started && !failed; i++) await page.waitForTimeout(1000);
               await page.waitForTimeout(3000);
               await page.screenshot({path:'browser-report/'+engine+'-offline-startup.png'});
               if (!started || failed) throw new Error('Finamp failed offline startup test');
               log('FINAMP_OFFLINE_STARTUP_OK');
-              await page.context().setOffline(false);
+              if (!process.env.FINAMP_SERVER_PID) await page.context().setOffline(false);
             } finally {
               fs.writeFileSync('browser-report/'+engine+'-console.txt', logs.join('\n'));
               await browser.close();
@@ -578,7 +590,7 @@ jobs:
           python3 -m http.server 8766 --bind 127.0.0.1 --directory "$PWD/build/localhost" > browser-report/localhost-http.log 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
-          FINAMP_BROWSER=webkit FINAMP_URL=http://127.0.0.1:8766/ node "$RUNNER_TEMP/finamp-test/smoke.cjs"
+          FINAMP_SERVER_PID="$server" FINAMP_BROWSER=webkit FINAMP_URL=http://127.0.0.1:8766/ node "$RUNNER_TEMP/finamp-test/smoke.cjs"
       - name: Upload browser diagnostics
         if: always()
         uses: actions/upload-artifact@v6
