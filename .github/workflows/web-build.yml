@@ -509,8 +509,40 @@ jobs:
           '''
           s=s.replace('<body>','<body>'+diagnostic,1)
           p.write_text(s)
+          # Install before the Flutter loader captures WebAssembly functions.
+          p=dst/'flutter_bootstrap.js'
+          shim = '''
+          (() => {
+            for (const [streaming, buffered] of [
+              ['instantiateStreaming', 'instantiate'], ['compileStreaming', 'compile']
+            ]) {
+              const native = WebAssembly[streaming]?.bind(WebAssembly);
+              if (!native) continue;
+              WebAssembly[streaming] = async (source, ...args) => {
+                const response = await source;
+                const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+                const url = new URL(response.url || location.href, location.href);
+                if (response.ok && url.origin === location.origin &&
+                    url.pathname.endsWith('.wasm') && mime !== 'application/wasm') {
+                  console.log('FINAMP_WASM_MIME_FALLBACK: '+url.pathname+' ('+mime+')');
+                  return WebAssembly[buffered](await response.arrayBuffer(), ...args);
+                }
+                return native(response, ...args);
+              };
+            }
+          })();
+          '''
+          p.write_text(shim+p.read_text())
+          import hashlib, re
           p=dst/'finamp-offline.js'
-          p.write_text(p.read_text().replace("finamp-shell-v1-","finamp-local-shell-v1-"))
+          worker=p.read_text().replace("finamp-shell-v1-","finamp-local-shell-v1-")
+          digest=hashlib.sha256()
+          for f in sorted(dst.rglob('*')):
+              if f.is_file() and f != p:
+                  digest.update(f.relative_to(dst).as_posix().encode())
+                  digest.update(f.read_bytes())
+          worker=re.sub(r'const VERSION = "[^"]+";', 'const VERSION = "'+digest.hexdigest()[:20]+'";',worker,count=1)
+          p.write_text(worker)
           print('Localhost edition ready; serve this folder directly as website root.')
           PY
       - name: Upload localhost edition
@@ -555,6 +587,7 @@ jobs:
               await page.waitForTimeout(10000);
               await page.screenshot({path:'browser-report/'+engine+'-startup.png'});
               if (!started || failed) throw new Error('Finamp did not complete browser startup cleanly');
+              if (engine==='webkit' && !logs.some(s=>s.includes('FINAMP_WASM_MIME_FALLBACK'))) throw new Error('Incorrect WASM MIME compatibility path was not exercised');
               await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/finamp-offline.js'), null, {timeout: 90000});
               started = false; failed = false;
               // WebKit's network emulation can block navigation before the
@@ -587,7 +620,15 @@ jobs:
       - name: Test localhost edition in WebKit
         shell: bash
         run: |
-          python3 -m http.server 8766 --bind 127.0.0.1 --directory "$PWD/build/localhost" > browser-report/localhost-http.log 2>&1 &
+          # Reproduce iPhone hosting apps that label .wasm as generic binary.
+          python3 - <<'PY' > browser-report/localhost-http.log 2>&1 &
+          from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+          from functools import partial
+          from pathlib import Path
+          class LocalhostHandler(SimpleHTTPRequestHandler):
+              extensions_map = dict(SimpleHTTPRequestHandler.extensions_map, **{'.wasm': 'application/octet-stream'})
+          ThreadingHTTPServer(('127.0.0.1',8766),partial(LocalhostHandler,directory=str(Path('build/localhost').resolve()))).serve_forever()
+          PY
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
           FINAMP_SERVER_PID="$server" FINAMP_BROWSER=webkit FINAMP_URL=http://127.0.0.1:8766/ node "$RUNNER_TEMP/finamp-test/smoke.cjs"
