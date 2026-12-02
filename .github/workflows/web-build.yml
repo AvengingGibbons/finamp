@@ -510,10 +510,7 @@ jobs:
                 setState(() {
                   _raw = next;
                   _status = status;
-                  _levels = List.generate(3, (i) {
-                    final weight = next[i] > _levels[i] ? 0.75 : 0.40;
-                    return _levels[i] + (next[i] - _levels[i]) * weight;
-                  });
+                  _levels = next;
                 });
               });
             }
