@@ -384,7 +384,41 @@ jobs:
               } finally {
                 if (identical(_completer, completer)) _completer = null;
               }''')
+          # The same concatenating source ID is reused across setAudioSources
+          # calls in just_audio 0.10.x. The web cache must not reuse its old
+          # children after the Dart-side playlist has been replaced.
+          replace('    _currentAudioSourcePlayer?.pause();\n    _audioSourcePlayer = getAudioSource(request.audioSourceMessage);',
+                  '    await _currentAudioSourcePlayer?.pause();\n    _audioSourcePlayers.clear();\n    _audioSourcePlayer = getAudioSource(request.audioSourceMessage);')
+          # A clear of the complete logical playlist can arrive after the
+          # platform playlist has already been emptied. Reconcile a full
+          # clear only; never silently ignore invalid partial ranges.
+          replace('    _concatenating(request.id)!\n        .removeRange(request.startIndex, request.endIndex);',
+                  '''    final target = _concatenating(request.id)!;
+              final fullClear = request.startIndex == 0 && request.shuffleOrder.isEmpty;
+              final end = fullClear ? target.audioSourcePlayers.length : request.endIndex;
+              target.removeRange(request.startIndex, end);
+              if (fullClear) {
+                _index = null;
+                _audioElementQueue.pause();
+                transition(ProcessingStateMessage.idle);
+                return ConcatenatingRemoveRangeResponse();
+              }''')
+          # Insertion and removal messages already carry the final shuffle
+          # order; do not apply index offsets to that final order again.
+          replace('    for (var i = 0; i < audioSourcePlayers.length; i++) {\n      if (_shuffleOrder[i] >= index) {\n        _shuffleOrder[i] += players.length;\n      }\n    }', '')
+          replace('    for (var i = 0; i < audioSourcePlayers.length; i++) {\n      if (_shuffleOrder[i] >= end) {\n        _shuffleOrder[i] -= (end - start);\n      }\n    }', '')
           p.write_text(s)
+          q = Path('lib/services/queue_service.dart')
+          qtext = q.read_text()
+          qtext = "import 'package:flutter/foundation.dart' show kIsWeb;\n" + qtext if 'package:flutter/foundation.dart' not in qtext else qtext
+          before = '      if (false || false) {'
+          # Native OS flags were rewritten earlier in this workflow.
+          assert before in qtext
+          qtext = qtext.replace(before, '      if (kIsWeb || false || false) {', 1)
+          before = '      await _audioHandler.clearFinampQueueItems();'
+          assert before in qtext
+          qtext = qtext.replace(before, '      if (!kIsWeb) await _audioHandler.clearFinampQueueItems();', 1)
+          q.write_text(qtext)
           print('Applied web audio loading and playback completer fixes')
           PY
       - name: Expose playback error diagnostics
