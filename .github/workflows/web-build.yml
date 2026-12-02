@@ -349,6 +349,44 @@ jobs:
           p.write_text(s)
           print('Applied browser adaptations; mapped', len(ids), 'schema identifiers.')
           PY
+      - name: Fix web audio loading race
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse, unquote
+          import json
+          config = Path('.dart_tool/package_config.json').resolve()
+          entry = next(x for x in json.loads(config.read_text())['packages'] if x['name'] == 'just_audio_web')
+          root = Path(unquote(urlparse(urljoin(config.as_uri(), entry['rootUri'])).path))
+          p = root/'lib/just_audio_web.dart'
+          s = p.read_text()
+          def replace(before, after):
+              global s
+              assert s.count(before) == 1, before
+              s = s.replace(before, after)
+          # Safari may deliver durationchange during await load(), clearing
+          # the shared completer before the awaiting continuation resumes.
+          replace('      _durationCompleter = Completer<dynamic>();',
+                  '      final durationCompleter = Completer<dynamic>();\n      _durationCompleter = durationCompleter;')
+          replace('        await _durationCompleter!.future;',
+                  '        await durationCompleter.future;')
+          replace('      } finally {\n        _durationCompleter = null;\n      }',
+                  '      } finally {\n        if (identical(_durationCompleter, durationCompleter)) _durationCompleter = null;\n      }')
+          # Establish the waiter before invoking play and keep its identity.
+          replace('    _audioElement.currentTime = _resumePos!;\n    await _audioElementQueue.play();\n    _completer = Completer<dynamic>();\n    await _completer!.future;\n    _completer = null;',
+                  '''    _interruptPlay();
+              final completer = Completer<dynamic>();
+              _completer = completer;
+              try {
+                _audioElement.currentTime = _resumePos ?? 0.0;
+                await _audioElementQueue.play();
+                await completer.future;
+              } finally {
+                if (identical(_completer, completer)) _completer = null;
+              }''')
+          p.write_text(s)
+          print('Applied web audio loading and playback completer fixes')
+          PY
       - name: Configure single Flutter bootstrap
         run: |
           cat > web/flutter_bootstrap.js <<'JS'
